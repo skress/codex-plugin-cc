@@ -16,7 +16,7 @@ import {
   resolveTimeoutMs
 } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
-import { terminateProcessTree } from "./lib/process.mjs";
+import { commandFileIdentity, terminateProcessTree } from "./lib/process.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 // Killing a wedged app-server should not take long; the client waits for the
@@ -131,8 +131,14 @@ async function main() {
   const completedBeforeStart = new Set();
   let shuttingDown = false;
   const sockets = new Set();
+  // Clients that loaded a thread on this app-server (thread/start, /resume, /fork)
+  // and haven't finished a turn on it since: a new app-server wouldn't know it.
+  const preparedSockets = new Set();
+  const THREAD_LOADING_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"]);
 
   async function connectUpstream() {
+    // Taken before the spawn: if codex is replaced meanwhile, the next check restarts.
+    const codexIdentity = commandFileIdentity("codex", process.env, cwd);
     const client = await CodexAppServerClient.connect(cwd, {
       disableBroker: true,
       closeTimeoutMs: UPSTREAM_CLOSE_TIMEOUT_MS,
@@ -141,6 +147,7 @@ async function main() {
         child.once("exit", () => upstreamProcesses.delete(child));
       }
     });
+    client.codexIdentity = codexIdentity;
     client.setNotificationHandler((message) => routeNotification(message));
     client.exitPromise.then(() => {
       if (appClient === client && !client.closed) {
@@ -159,6 +166,20 @@ async function main() {
 
   function isOwned() {
     return Boolean(activeRequestSocket || activeStreamSocket);
+  }
+
+  // An upgrade (e.g. brew upgrade) replaces codex while this app-server keeps
+  // running from the old installation, whose helper executables may be gone:
+  // then it fails later in a turn, not at once. So an idle broker starts a new
+  // app-server from the current codex before it serves the next request. Not
+  // before a request on a thread this app-server has loaded (turn/start after
+  // thread/start, for instance): a new app-server wouldn't know that thread.
+  // thread/resume and thread/fork load the thread themselves. And only while no
+  // client has prepared a thread here that it hasn't finished a turn on: it may be
+  // between its thread/start and its turn/start.
+  function codexWasReplaced() {
+    const current = commandFileIdentity("codex", process.env, cwd);
+    return Boolean(current && appClient?.codexIdentity && current !== appClient.codexIdentity);
   }
 
   async function restartUpstreamIfIdle() {
@@ -187,6 +208,8 @@ async function main() {
           }
           appClient = replacement;
           restartReason = null;
+          // Threads prepared on the previous app-server are gone with it.
+          preparedSockets.clear();
         } catch (error) {
           process.stderr.write(`Failed to restart the Codex app-server: ${error instanceof Error ? error.message : String(error)}\n`);
         }
@@ -198,6 +221,9 @@ async function main() {
   }
 
   function releaseStream() {
+    if (activeStreamSocket) {
+      preparedSockets.delete(activeStreamSocket);
+    }
     clearTimeout(orphanTimer);
     orphanTimer = null;
     activeStreamSocket = null;
@@ -355,6 +381,11 @@ async function main() {
         const allowInterruptDuringActiveStream =
           isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
 
+        const loadsNoOldThread =
+          !message.params?.threadId || message.method === "thread/resume" || message.method === "thread/fork";
+        if (!isOwned() && !restartReason && !restarting && loadsNoOldThread && preparedSockets.size === 0 && codexWasReplaced()) {
+          restartReason = "codex was replaced";
+        }
         if (!isOwned() && restartReason) {
           await restartUpstreamIfIdle();
         }
@@ -408,11 +439,17 @@ async function main() {
             continue;
           }
           send(socket, { id: message.id, result });
+          if (THREAD_LOADING_METHODS.has(message.method) && !socket.destroyed && sockets.has(socket)) {
+            preparedSockets.add(socket);
+          }
           const startedTurnId = result?.turn?.id ?? null;
           const finishedAlready =
             (startedTurnId && completedBeforeStart.has(startedTurnId)) ||
             (result?.turn?.status && result.turn.status !== "inProgress");
           completedBeforeStart.clear();
+          if (isStreaming && finishedAlready) {
+            preparedSockets.delete(socket);
+          }
           if (isStreaming && !finishedAlready) {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
@@ -478,11 +515,13 @@ async function main() {
 
     socket.on("close", () => {
       sockets.delete(socket);
+      preparedSockets.delete(socket);
       clearSocketOwnership(socket);
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
+      preparedSockets.delete(socket);
       clearSocketOwnership(socket);
     });
   });

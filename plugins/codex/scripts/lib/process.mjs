@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
 
 export function runCommand(command, args = [], options = {}) {
@@ -54,6 +55,36 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
 
 function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
+}
+
+// Identifies the file that `command` resolves to on PATH (after symlinks), so a
+// caller can notice that an upgrade replaced it: Homebrew points the symlink at a
+// new versioned directory and removes the old one, npm rewrites the file. Null when
+// the command isn't found or PATH is unset. Empty and relative PATH entries
+// (and an empty PATH) are resolved against `cwd`, as when the command is spawned there.
+export function commandFileIdentity(command, env = process.env, cwd = process.cwd()) {
+  const sep = process.platform === "win32" ? ";" : ":";
+  const names = process.platform === "win32" ? [`${command}.cmd`, `${command}.exe`, command] : [command];
+  if (env.PATH === undefined) {
+    return null;
+  }
+  for (const dir of String(env.PATH).split(sep)) {
+    for (const name of names) {
+      const candidate = path.resolve(cwd, dir || ".", name);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        const real = fs.realpathSync(candidate);
+        const stat = fs.statSync(real);
+        if (!stat.isFile()) {
+          continue;
+        }
+        return `${real}|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeMs}`;
+      } catch {
+        // Not here: keep looking along PATH.
+      }
+    }
+  }
+  return null;
 }
 
 export function terminateProcessTree(pid, options = {}) {

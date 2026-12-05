@@ -158,6 +158,152 @@ test("after a resume timeout the shared broker restarts Codex and the resume is 
   assert.equal(ctx.fakeState().turnStartRequests, 2);
 });
 
+// What brew upgrade does: the codex on PATH becomes a different file, while the
+// running app-server still belongs to the old one (whose helpers may be gone).
+function replaceCodex(ctx) {
+  const codex = path.join(ctx.binDir, "codex");
+  fs.copyFileSync(codex, `${codex}.new`);
+  fs.chmodSync(`${codex}.new`, 0o755);
+  fs.renameSync(`${codex}.new`, codex);
+}
+
+test("a Codex binary replaced by an upgrade gets a new app-server before the next request", () => {
+  const ctx = setupRepo("review-ok");
+  assert.equal(task(ctx, ["--json", "first round"]).status, 0);
+  const startsBefore = ctx.fakeState().appServerStarts;
+
+  replaceCodex(ctx);
+
+  const upgraded = task(ctx, ["--json", "second round"]);
+  assert.equal(upgraded.status, 0, upgraded.stderr);
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1, "the broker kept the app-server of the old binary");
+
+  // The same binary again: no further restart.
+  assert.equal(task(ctx, ["--json", "third round"]).status, 0);
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1);
+});
+
+test("an upgrade between thread/start and turn/start leaves that turn on the app-server that knows the thread", async () => {
+  const ctx = setupRepo("review-ok");
+  const endpoint = await startBroker(ctx);
+  const a = brokerSocket(endpoint);
+  await a.connected;
+  const started = await a.reply(a.send("thread/start", { cwd: ctx.repo }));
+  const startsBefore = ctx.fakeState().appServerStarts;
+
+  replaceCodex(ctx);
+  const turn = await a.reply(a.send("turn/start", { threadId: started.result.thread.id, input: [{ type: "text", text: "go", text_elements: [] }] }));
+  assert.equal(turn.error, undefined, JSON.stringify(turn.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore, "the broker replaced the app-server between thread/start and turn/start");
+
+  // The next request that loads no thread of the old app-server gets the new one.
+  let next;
+  const deadline = Date.now() + 8000;
+  do {
+    next = await a.reply(a.send("thread/start", { cwd: ctx.repo }));
+    if (next.error?.code !== BROKER_BUSY_RPC_CODE) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.equal(next.error, undefined, JSON.stringify(next.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1);
+  a.socket.destroy();
+  await sendBrokerShutdown(endpoint);
+});
+
+test("an upgrade is not applied while another client may hold a thread on the old app-server", async () => {
+  const ctx = setupRepo("review-ok");
+  const endpoint = await startBroker(ctx);
+  const a = brokerSocket(endpoint);
+  const b = brokerSocket(endpoint);
+  await Promise.all([a.connected, b.connected]);
+  const started = await a.reply(a.send("thread/start", { cwd: ctx.repo }));
+  const startsBefore = ctx.fakeState().appServerStarts;
+
+  replaceCodex(ctx);
+  // b's request would restart the app-server if b were alone; a still prepares its turn.
+  const listed = await b.reply(b.send("thread/list", {}));
+  assert.equal(listed.error, undefined, JSON.stringify(listed.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore);
+  const turn = await a.reply(a.send("turn/start", { threadId: started.result.thread.id, input: [{ type: "text", text: "go", text_elements: [] }] }));
+  assert.equal(turn.error, undefined, JSON.stringify(turn.error));
+
+  // Once b is the only client left, its next request gets the new app-server.
+  a.socket.destroy();
+  let next;
+  const deadline = Date.now() + 8000;
+  do {
+    next = await b.reply(b.send("thread/start", { cwd: ctx.repo }));
+    if (next.error?.code !== BROKER_BUSY_RPC_CODE && ctx.fakeState().appServerStarts > startsBefore) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.equal(next.error, undefined, JSON.stringify(next.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1);
+  b.socket.destroy();
+  await sendBrokerShutdown(endpoint);
+});
+
+test("idle connected clients don't keep the app-server of a replaced codex", async () => {
+  const ctx = setupRepo("review-ok");
+  const endpoint = await startBroker(ctx);
+  const a = brokerSocket(endpoint);
+  const b = brokerSocket(endpoint);
+  await Promise.all([a.connected, b.connected]);
+  assert.equal((await a.reply(a.send("thread/list", {}))).error, undefined);
+  const startsBefore = ctx.fakeState().appServerStarts;
+
+  replaceCodex(ctx);
+  // Neither client has prepared a thread: b's new thread runs on the new codex.
+  const started = await b.reply(b.send("thread/start", { cwd: ctx.repo }));
+  assert.equal(started.error, undefined, JSON.stringify(started.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1);
+  a.socket.destroy();
+  b.socket.destroy();
+  await sendBrokerShutdown(endpoint);
+});
+
+test("a client whose turn finished with its acknowledgement doesn't hold back the upgrade", async () => {
+  const ctx = setupRepo("batched-replies");
+  const endpoint = await startBroker(ctx);
+  const a = brokerSocket(endpoint);
+  const b = brokerSocket(endpoint);
+  await Promise.all([a.connected, b.connected]);
+  const started = await a.reply(a.send("thread/start", { cwd: ctx.repo }));
+  const turn = await a.reply(a.send("turn/start", { threadId: started.result.thread.id, input: [{ type: "text", text: "go", text_elements: [] }] }));
+  assert.equal(turn.error, undefined, JSON.stringify(turn.error));
+  const startsBefore = ctx.fakeState().appServerStarts;
+
+  replaceCodex(ctx);
+  // a stays connected, but its turn is over: b's new thread runs on the new codex.
+  let next;
+  const deadline = Date.now() + 8000;
+  do {
+    next = await b.reply(b.send("thread/start", { cwd: ctx.repo }));
+    if (next.error?.code !== BROKER_BUSY_RPC_CODE) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.equal(next.error, undefined, JSON.stringify(next.error));
+  assert.equal(ctx.fakeState().appServerStarts, startsBefore + 1);
+  a.socket.destroy();
+  b.socket.destroy();
+  await sendBrokerShutdown(endpoint);
+});
+
+test("an empty PATH entry is the working directory, as for spawning codex", () => {
+  const dir = makeTempDir();
+  installFakeCodex(dir);
+  const env = { PATH: `:${process.env.PATH}` };
+  assert.ok(processLib.commandFileIdentity("codex", env, dir)?.startsWith(fs.realpathSync(path.join(dir, "codex"))));
+  assert.ok(processLib.commandFileIdentity("codex", { PATH: "" }, dir)?.startsWith(fs.realpathSync(path.join(dir, "codex"))));
+  assert.equal(processLib.commandFileIdentity("codex", { PATH: "" }, makeTempDir()), null);
+  assert.equal(processLib.commandFileIdentity("codex", {}, dir), null);
+});
+
 test("a broker keeps serving other clients after an upstream request timed out", () => {
   const ctx = setupRepo("resume-hangs");
   linkThread(ctx, "impl");
